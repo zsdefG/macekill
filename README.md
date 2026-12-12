@@ -31,6 +31,10 @@ The GUI key is **F12** by default and can be changed in the GUI's 界面 tab.
 - [MaceTarget](https://github.com/zsdefG/macetarget) - independent target selection and TargetHUD
 - [MaceGUI](https://github.com/zsdefG/macegui) - watermark, FPS/ping, HUD layout
 
+## Legacy builds
+
+Older versions (including the pre-add-on 1.9.x / 1.14.x builds) are archived in [zsdefG/macekill-legacy](https://github.com/zsdefG/macekill-legacy).
+
 ## License
 
 GPL-3.0. Ported from LiquidBounce's MaceKill module (CCBlueX).
