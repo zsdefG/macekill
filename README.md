@@ -1,5 +1,7 @@
 # MaceKill
 
+> 中文文档 / Chinese: [README.zh-CN.md](README.zh-CN.md)
+
 Client-side Fabric mod for **Minecraft 1.21 / 1.21.1** that makes the mace smash attack land reliably: it fakes the fall distance right before the attack, optionally wears an elytra so the burst has a much larger movement budget, and holds uncharged swings until the attack gauge is full.
 
 MaceKill is also the **host** for the MaceKill add-on family. Its NightX GUI, settings framework, HUD service and command bus are exposed as a small public API (`dev.macekill.api`) that the add-ons build on.
