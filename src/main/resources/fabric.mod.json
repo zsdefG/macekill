@@ -1,0 +1,33 @@
+{
+  "schemaVersion": 1,
+  "id": "macekill",
+  "version": "${version}",
+  "name": "MaceKill",
+  "icon": "assets/macekill/icon.png",
+  "description": "Standalone port of LiquidBounce's MaceKill module for Minecraft 1.21/1.21.1: fakes the fall distance right before an attack so the mace smash bonus lands. Wears an elytra for the burst to triple the server's movement budget. Commands: /macekill open|close|speed|key|elytra (with Tab completion). Client side only.",
+  "authors": [
+    "zsdefG"
+  ],
+  "contributors": [
+    "CCBlueX (LiquidBounce upstream port)"
+  ],
+  "license": "GPL-3.0",
+  "environment": "client",
+  "entrypoints": {
+    "client": [
+      "dev.macekill.MaceKillClient"
+    ]
+  },
+  "mixins": [
+    "macekill.mixins.json"
+  ],
+  "custom": {
+    "macekill:nightx_api": 1
+  },
+  "depends": {
+    "fabricloader": ">=0.15.0",
+    "fabric-api": ">=0.102.0",
+    "minecraft": ">=1.21 <1.21.2",
+    "java": ">=21"
+  }
+}

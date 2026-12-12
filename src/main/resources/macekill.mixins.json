@@ -1,0 +1,19 @@
+{
+  "required": true,
+  "minVersion": "0.8",
+  "package": "dev.macekill.mixin",
+  "compatibilityLevel": "JAVA_21",
+  "client": [
+    "ClientCommonPacketListenerMixin",
+    "ClientPacketListenerMixin",
+    "ConnectionAccessor",
+    "ConnectionMixin",
+    "MinecraftMixin",
+    "MultiPlayerGameModeMixin",
+    "KeyboardHandlerMixin",
+    "ServerboundInteractPacketAccessor"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}
