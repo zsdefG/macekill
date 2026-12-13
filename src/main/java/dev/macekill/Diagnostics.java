@@ -284,6 +284,8 @@ public final class Diagnostics {
         // Counted whether or not debug is on: the periodic summary needs it, and the check itself
         // costs one window comparison per sound.
         smashCount++;
+        // The fake fall survived: stop the correction backoff from growing.
+        MaceKill.get().onSpoofAccepted();
         if (pendingHit != null) {
             pendingHit.smashHeard = true;
         }

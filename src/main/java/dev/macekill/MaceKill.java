@@ -223,6 +223,9 @@ public final class MaceKill implements ToggleKeybind.Listener {
     /** First client tick at which spoofing is allowed again after a server correction. */
     private int quietUntilTick;
 
+    /** Consecutive rejections, used to grow the quiet window instead of retrying forever. */
+    private int rejectStreak;
+
     /** Tick of the last attack attempt, released or held back by the charge gate. */
     private int lastAttackAttemptTick = -CHARGE_SPAM_WINDOW_TICKS;
 
@@ -773,7 +776,22 @@ public final class MaceKill implements ToggleKeybind.Listener {
      * chance to be corrected again. Staying quiet for a few ticks costs at most one swing.</p>
      */
     public void onSpoofRejected() {
-        quietUntilTick = clientTicks + REJECT_COOLDOWN_TICKS;
+        rejectStreak = Math.min(6, rejectStreak + 1);
+        // 8, 16, 32, 64, 100 ticks: a loop of "spoof -> correction -> spoof" is what the client
+        // sees as rubber-banding, so each rejection buys the server more time to settle.
+        int cooldown = Math.min(100, REJECT_COOLDOWN_TICKS << Math.min(4, rejectStreak - 1));
+        quietUntilTick = clientTicks + cooldown;
+    }
+
+    /** A smash sound proves the server kept the fake fall; the streak starts over. */
+    public void onSpoofAccepted() {
+        rejectStreak = 0;
+        quietUntilTick = 0;
+    }
+
+    /** True while the server's last correction is still being acknowledged. */
+    public boolean isCoolingDown() {
+        return clientTicks < quietUntilTick;
     }
 
     /** Runs once per client tick, from {@code Minecraft#tick}. */

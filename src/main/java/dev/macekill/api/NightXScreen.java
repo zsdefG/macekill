@@ -323,7 +323,8 @@ public final class NightXScreen extends Screen {
                     return true;
                 }
                 if (button == 0) {
-                    if (setting.kind() == Setting.Kind.BOOL || setting.kind() == Setting.Kind.CHOICE) {
+                    if (setting.kind() == Setting.Kind.BOOL || setting.kind() == Setting.Kind.CHOICE
+                            || setting.kind() == Setting.Kind.ACTION) {
                         setting.activate();
                     } else {
                         setting.increment();

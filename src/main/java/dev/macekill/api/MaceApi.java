@@ -77,6 +77,11 @@ public final class MaceApi {
         return targetProvider;
     }
 
+    /** True while MaceKill is waiting out a server position correction. */
+    public static boolean spoofCoolingDown() {
+        return dev.macekill.MaceKill.get().isCoolingDown();
+    }
+
     /** Every add-on registered so far, in registration order. */
     public static java.util.List<Addon> addons() {
         return java.util.List.copyOf(ADDONS);

@@ -29,7 +29,7 @@ public abstract class Setting<T> {
 
     /** The widget kind the NightX screen uses to draw and edit this setting. */
     public enum Kind {
-        BOOL, INT, DOUBLE, CHOICE, COLOR, KEY
+        BOOL, INT, DOUBLE, CHOICE, COLOR, KEY, ACTION
     }
 
     /** Palette the {@link Color} kind cycles through; first entry is the NightX accent. */
@@ -131,12 +131,49 @@ public abstract class Setting<T> {
         return new Color(id, label, getter, setter);
     }
 
+    /** A row that just runs something when clicked (opens a sub-screen, for example). */
+    public static Action action(String id, String label, Supplier<String> display, Runnable action) {
+        return new Action(id, label, display, action);
+    }
+
     public static Key key(String id, String label,
                           Supplier<InputConstants.Key> getter, Consumer<InputConstants.Key> setter) {
         return new Key(id, label, getter, setter);
     }
 
     // ---------------------------------------------------------------- kinds
+
+    /** Click-to-run row: carries no value, so it is never persisted. */
+    public static final class Action extends Setting<Void> {
+
+        private final Supplier<String> display;
+        private final Runnable action;
+
+        private Action(String id, String label, Supplier<String> display, Runnable action) {
+            super(id, label, Kind.ACTION, () -> null, value -> { });
+            this.display = display;
+            this.action = action;
+        }
+
+        @Override
+        public String displayValue() {
+            return display == null ? "打开" : display.get();
+        }
+
+        @Override
+        public void activate() {
+            action.run();
+        }
+
+        @Override
+        public JsonElement toJson() {
+            return new JsonPrimitive(true);
+        }
+
+        @Override
+        public void fromJson(JsonElement json) {
+        }
+    }
 
     /** On/off switch. */
     public static final class Bool extends Setting<Boolean> {
