@@ -6,6 +6,7 @@ import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.network.chat.Component;
+import net.minecraft.network.protocol.game.ServerboundMovePlayerPacket;
 import net.minecraft.network.protocol.game.ServerboundPlayerActionPacket;
 import net.minecraft.network.protocol.game.ServerboundPlayerCommandPacket;
 import net.minecraft.network.protocol.game.ServerboundInteractPacket;
@@ -168,6 +169,9 @@ public final class MaceKill implements ToggleKeybind.Listener {
     /** 本次会话内实际发出的破盾攻击次数；只由客户端线程递增。 */
     private static volatile int shieldBreakCount;
 
+    /** 最近一次破盾攻击的目标实体 id，用于 HUD 在目标头顶标记“破盾”；没有时为 -1。 */
+    private static volatile int lastShieldBreakTargetId = -1;
+
     /**
      * Whether an automatic attack stream is held back until the attack gauge is full.
      *
@@ -195,14 +199,8 @@ public final class MaceKill implements ToggleKeybind.Listener {
     /** Guards the recursive {@link #onAttack} triggered by the shield-break swing. */
     private boolean breaking;
 
-    /** Server side hotbar slot to restore after the attack, -1 when nothing is pending. */
-    private int restoreSlot = -1;
-
-    /** Whether the server was told to stop sprinting for the current attack. */
-    private boolean restoreSprint;
-
-    /** Whether the server's hands are swapped for the attack in flight and have to be put back. */
-    private boolean handsSwapped;
+    /** Everything the server was told to change for one swing; rolled back as one transaction. */
+    private final AttackPreparation preparations = new AttackPreparation();
 
     /** Where the spoof left the server side player, or {@code null} when no attack is in flight. */
     private @Nullable Vec3 spoofBase;
@@ -238,6 +236,51 @@ public final class MaceKill implements ToggleKeybind.Listener {
      * unable to attack at all.
      */
     private int chargeHoldStartTick = -1;
+
+    /**
+     * Server-only look direction queued by an add-on (MaceAura's silent aim) for the next attack.
+     * The burst carries it in its {@code PosRot} packets, so no separate rotation packet is spent
+     * on the movement budget the ladder needs; when no burst goes out, one {@code Rot} packet is
+     * sent right before the attack instead.
+     */
+    private @Nullable PendingRotation pendingRotation;
+    private int pendingRotationTick = -100;
+
+    /** A yaw/pitch pair waiting to be shipped with the next attack; {@link #attached} flips once a burst carried it. */
+    public static final class PendingRotation {
+        public final float yaw;
+        public final float pitch;
+        boolean attached;
+
+        PendingRotation(float yaw, float pitch) {
+            this.yaw = yaw;
+            this.pitch = pitch;
+        }
+    }
+
+    /**
+     * Queues a server-only aim direction for the attack that is about to be sent this tick.
+     *
+     * @return {@code false} when the module is off; the caller then has to send its own rotation packet
+     */
+    public boolean setPendingRotation(float yaw, float pitch) {
+        if (!enabled) {
+            return false;
+        }
+        pendingRotation = new PendingRotation(yaw, pitch);
+        pendingRotationTick = clientTicks;
+        return true;
+    }
+
+    /** Takes the queued rotation if it is fresh enough to belong to the current attack. */
+    private @Nullable PendingRotation takePendingRotation() {
+        PendingRotation rotation = pendingRotation;
+        pendingRotation = null;
+        if (rotation == null || clientTicks - pendingRotationTick > 2) {
+            return null;
+        }
+        return rotation;
+    }
 
     private MaceKill() {
     }
@@ -307,6 +350,11 @@ public final class MaceKill implements ToggleKeybind.Listener {
     /** 本次会话内实际发出的破盾攻击次数；MaceKill 未加载时该接口不可用。 */
     public static int shieldBreaks() {
         return shieldBreakCount;
+    }
+
+    /** 最近一次破盾攻击瞄准的目标实体 id，-1 表示还没有破过盾。 */
+    public static int lastShieldBreakTargetId() {
+        return lastShieldBreakTargetId;
     }
 
     public boolean isCharge() {
@@ -398,6 +446,7 @@ public final class MaceKill implements ToggleKeybind.Listener {
             // 所以这里统计的是“破盾攻击已发出”，不是服务端确认的破盾。上一行 send 抛异常时不会走到这里。
             lastShieldBreakAt = System.currentTimeMillis();
             shieldBreakCount++;
+            lastShieldBreakTargetId = target.getId();
         } finally {
             player.getInventory().selected = restore;
             connection.send(new ServerboundSetCarriedItemPacket(restore));
@@ -420,7 +469,7 @@ public final class MaceKill implements ToggleKeybind.Listener {
      * @return {@code true} 当这一击应当被扣在客户端，等蓄力条攒满再放
      */
     public boolean suppressUnchargedAttack() {
-        if (externalAttack) {
+        if (externalAttackPending()) {
             return false;
         }
         Minecraft minecraft = Minecraft.getInstance();
@@ -489,17 +538,50 @@ public final class MaceKill implements ToggleKeybind.Listener {
      * @param target the entity being attacked, only used for the diagnostics; {@code null} when the
      *               packet refers to an entity the client does not have
      */
-    /** Set by a consumer (MaceAura's charge) that already owns the fall distance of this attack. */
-    private volatile boolean externalAttack;
+    /**
+     * One-shot token for an attack that a consumer (MaceAura's charge) already prepared the fall
+     * distance for. It is bound to the target id and expires one client tick after it is armed, so
+     * a missed or cancelled swing can never make an unrelated later attack look externally managed.
+     */
+    private static final int EXTERNAL_NONE = Integer.MIN_VALUE;
+    private int externalAttackTargetId = EXTERNAL_NONE;
+    private int externalAttackExpiresTick = -1;
 
-    /** Marks the next outgoing attack as externally managed: no spoof, no charge-gate cancel. */
+    /** Marks the next outgoing attack (same tick, any target) as externally managed. */
     public void markExternalAttack() {
-        externalAttack = true;
+        markExternalAttack(null);
+    }
+
+    /** Marks the next outgoing attack against {@code target} as externally managed. */
+    public void markExternalAttack(@Nullable Entity target) {
+        externalAttackTargetId = target == null ? -1 : target.getId();
+        externalAttackExpiresTick = clientTicks + 1;
+    }
+
+    /** True when a live external-attack token exists, regardless of target. */
+    private boolean externalAttackPending() {
+        return externalAttackTargetId != EXTERNAL_NONE && clientTicks <= externalAttackExpiresTick;
     }
 
     /** True when the next attack belongs to a consumer; consumes nothing. */
     public boolean isExternalAttack() {
-        return externalAttack;
+        return externalAttackPending();
+    }
+
+    /** Consumes the token when it matches {@code target}; expired tokens are dropped silently. */
+    private boolean consumeExternalAttack(@Nullable Entity target) {
+        if (!externalAttackPending()) {
+            externalAttackTargetId = EXTERNAL_NONE;
+            externalAttackExpiresTick = -1;
+            return false;
+        }
+        boolean matches = externalAttackTargetId < 0
+                || (target != null && target.getId() == externalAttackTargetId);
+        if (matches) {
+            externalAttackTargetId = EXTERNAL_NONE;
+            externalAttackExpiresTick = -1;
+        }
+        return matches;
     }
 
     public void onAttack(@Nullable Entity target) {
@@ -507,18 +589,33 @@ public final class MaceKill implements ToggleKeybind.Listener {
         if (breaking) {
             return;
         }
+        PendingRotation rotation = takePendingRotation();
+        try {
+            attack(target, rotation);
+        } finally {
+            if (rotation != null && !rotation.attached) {
+                // No burst carried the rotation (module off, throttled, no mace in reach, ...): send
+                // the single Rot packet now so the attack that follows still faces the target.
+                Minecraft minecraft = Minecraft.getInstance();
+                if (minecraft.getConnection() != null && minecraft.player != null) {
+                    minecraft.getConnection().send(new ServerboundMovePlayerPacket.Rot(
+                            rotation.yaw, rotation.pitch, minecraft.player.onGround()));
+                }
+            }
+        }
+    }
 
+    private void attack(@Nullable Entity target, @Nullable PendingRotation rotation) {
         spoofBase = null;
 
         if (!enabled) {
             return;
         }
 
-        if (externalAttack) {
+        if (consumeExternalAttack(target)) {
             // The consumer dropped the server's copy itself and the real fall distance is already
             // sitting in it; spoofing here would overwrite that with a fake short fall (live logs
             // showed a 32.5 block charge confirmed as h=9).
-            externalAttack = false;
             if (diagnostics.isDebug()) {
                 diagnostics.message("外部托管攻击：跳过欺骗，按真实下落结算");
             }
@@ -648,11 +745,10 @@ public final class MaceKill implements ToggleKeybind.Listener {
             // smash calculation. The F key's swap action is the only way to change that: the server
             // swaps the two stacks, reads the mace as the main hand for this hit, and is told to
             // swap back right after the attack packet.
-            swapHands(connection);
+            preparations.swapHands(connection);
         } else if (maceSlot != player.getInventory().selected) {
             // Silent hotbar switch: only the server is told, the client keeps its own slot.
-            connection.send(new ServerboundSetCarriedItemPacket(maceSlot));
-            restoreSlot = player.getInventory().selected;
+            preparations.selectHotbar(maceSlot, player, connection);
         }
 
         // Player#attack multiplies the finished damage - smash bonus included - by 1.5 only when
@@ -665,15 +761,13 @@ public final class MaceKill implements ToggleKeybind.Listener {
         boolean critAttempt = forceCrit && player.isSprinting() && !player.isInWater()
                 && !player.onClimbable() && !player.hasEffect(MobEffects.BLINDNESS);
         if (critAttempt) {
-            connection.send(new ServerboundPlayerCommandPacket(player,
-                    ServerboundPlayerCommandPacket.Action.STOP_SPRINTING));
-            restoreSprint = true;
+            preparations.beginCrit(player, connection);
         }
 
         int packetsBeforeSpoof = movePacketsThisTick;
         float localFallDistance = player.fallDistance;
         FallSpoof.SpoofResult result =
-                FallSpoof.spoof(connection, player, fallHeight, packetsBeforeSpoof, glide);
+                FallSpoof.spoof(connection, player, fallHeight, packetsBeforeSpoof, glide, rotation);
         if (!result.sent()) {
             // Throttled like every other skip: a held button reaches this line twenty times a
             // second, and under a low ceiling every one of them says the same thing. Live logs had
@@ -719,6 +813,18 @@ public final class MaceKill implements ToggleKeybind.Listener {
     /**
      * Called once the attack packet is out, i.e. after the server has already seen the hit.
      */
+    /**
+     * Cleanup for an attack packet the charge gate cancelled before it left the client. The gate
+     * runs before {@link #onAttackPacket} for the same packet, so normally no spoof was prepared
+     * for it at all; only touch the transaction when a spoof is actually pending, otherwise a
+     * cancelled swing would roll back preparations or an elytra lease belonging to another attack.
+     */
+    public void onAttackPacketCancelled() {
+        if (spoofBase != null) {
+            afterAttack();
+        }
+    }
+
     public void afterAttack() {
         Vec3 base = spoofBase;
         spoofBase = null;
@@ -755,9 +861,30 @@ public final class MaceKill implements ToggleKeybind.Listener {
         if (player != null) {
             ElytraAssist.get().restore(player, minecraft);
         }
-        restoreHotbar();
-        restoreSprint();
-        restoreHands();
+        preparations.rollback(player, minecraft);
+    }
+
+    /**
+     * Crit preparation for an attack an add-on sends itself (MaceAura's charge strike). Same rule
+     * as the module's own swings: only when forceCrit is on and the server-side crit conditions
+     * actually fail for a reason the stop command can fix. The caller must pair a {@code true}
+     * with {@link #endExternalCrit} right after the attack packet went out.
+     */
+    public boolean beginExternalCrit(LocalPlayer player, ClientPacketListener connection) {
+        if (!enabled || !forceCrit) {
+            return false;
+        }
+        if (!player.isSprinting() || player.isInWater() || player.onClimbable()
+                || player.hasEffect(MobEffects.BLINDNESS)) {
+            return false;
+        }
+        preparations.beginCrit(player, connection);
+        return true;
+    }
+
+    /** Undoes {@link #beginExternalCrit}; safe to call when nothing was prepared. */
+    public void endExternalCrit(@Nullable LocalPlayer player, Minecraft minecraft) {
+        preparations.rollback(player, minecraft);
     }
 
     /** Called from the packet send hook, for every movement packet that leaves the client. */
@@ -794,6 +921,16 @@ public final class MaceKill implements ToggleKeybind.Listener {
         return clientTicks < quietUntilTick;
     }
 
+    /** Client ticks left in the post-correction quiet window; 0 when not cooling down. */
+    public int cooldownTicksRemaining() {
+        return Math.max(0, quietUntilTick - clientTicks);
+    }
+
+    /** Movement packets this client has sent in the current client tick (all senders). */
+    public int movePacketsThisTick() {
+        return movePacketsThisTick;
+    }
+
     /** Runs once per client tick, from {@code Minecraft#tick}. */
     public void onClientTick(Minecraft minecraft) {
         // The server's movement budget is counted per tick, so our bookkeeping restarts with it.
@@ -804,9 +941,15 @@ public final class MaceKill implements ToggleKeybind.Listener {
         keybind.pollToggle(minecraft);
 
         // Safety net in case an attack path never reached our RETURN hook, and the retry path for a
-        // restore that was refused because a screen was open. Same routine the attack path uses, so
-        // there is exactly one definition of "put everything back".
-        revertServerSidePreparations(minecraft.player, minecraft);
+        // restore that was refused because a screen was open. The elytra part goes through
+        // restoreIfIdle: an elytra a consumer holds (MaceAura's charge wears it for the whole climb)
+        // must survive this pass, or the server's glide flag drops on the next tick and the climb
+        // loses its 300 budget mid-air.
+        LocalPlayer player = minecraft.player;
+        if (player != null) {
+            ElytraAssist.get().restoreIfIdle(player, minecraft);
+        }
+        preparations.rollback(player, minecraft);
     }
 
     public void toggle() {
@@ -814,73 +957,6 @@ public final class MaceKill implements ToggleKeybind.Listener {
         MaceKillConfig.save(this);
         feedback("MaceKill " + (enabled ? "已开启" : "已关闭")
                 + " · FallHeight " + fallHeight);
-    }
-
-    // --- server side preparations and their rollback -------------------------
-
-    private void restoreHotbar() {
-        if (restoreSlot < 0) {
-            return;
-        }
-
-        ClientPacketListener connection = Minecraft.getInstance().getConnection();
-        if (connection != null) {
-            connection.send(new ServerboundSetCarriedItemPacket(restoreSlot));
-        }
-        restoreSlot = -1;
-    }
-
-    /**
-     * Tells the server to swap the main and the off hand, the same action the F key sends.
-     *
-     * <p>{@code ServerGamePacketListenerImpl#handlePlayerAction} swaps the two stacks and calls
-     * {@code stopUsingItem()}, but it does not broadcast the inventory: slot changes reach the
-     * client from {@code ServerPlayer#tick}, once per tick. Both swaps are sent within the same
-     * tick, so the client never receives a slot update and the hotbar does not flicker. The price
-     * is that a right click in progress (a raised shield, eating) is cancelled by the swap.</p>
-     */
-    private void swapHands(ClientPacketListener connection) {
-        connection.send(new ServerboundPlayerActionPacket(
-                ServerboundPlayerActionPacket.Action.SWAP_ITEM_WITH_OFFHAND,
-                BlockPos.ZERO, Direction.DOWN));
-        handsSwapped = true;
-    }
-
-    /** Puts the hands back once the server has read the offhand mace for the hit. */
-    private void restoreHands() {
-        if (!handsSwapped) {
-            return;
-        }
-        handsSwapped = false;
-
-        ClientPacketListener connection = Minecraft.getInstance().getConnection();
-        if (connection != null) {
-            connection.send(new ServerboundPlayerActionPacket(
-                    ServerboundPlayerActionPacket.Action.SWAP_ITEM_WITH_OFFHAND,
-                    BlockPos.ZERO, Direction.DOWN));
-        }
-    }
-
-    /**
-     * Undoes the server side sprint stop that bought the critical multiplier. Only the flag the
-     * server holds is restored; the client never left sprint, so movement is unaffected.
-     */
-    private void restoreSprint() {
-        if (!restoreSprint) {
-            return;
-        }
-        restoreSprint = false;
-
-        Minecraft minecraft = Minecraft.getInstance();
-        ClientPacketListener connection = minecraft.getConnection();
-        LocalPlayer player = minecraft.player;
-        if (connection == null || player == null || !player.isSprinting()) {
-            // The player actually stopped sprinting while the hit was in flight, so the two sides
-            // already agree; starting again here would put them out of sync.
-            return;
-        }
-        connection.send(new ServerboundPlayerCommandPacket(player,
-                ServerboundPlayerCommandPacket.Action.START_SPRINTING));
     }
 
     // --- helpers --------------------------------------------------------------

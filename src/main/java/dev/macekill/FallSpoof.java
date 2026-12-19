@@ -12,6 +12,7 @@ import net.minecraft.network.protocol.game.ServerboundPlayerCommandPacket;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 import net.minecraft.world.phys.shapes.VoxelShape;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * Makes the server believe the player just dropped, without tripping its movement check.
@@ -122,8 +123,23 @@ final class FallSpoof {
      */
     private static final int MAX_BURST_PACKETS = PACKET_BUDGET_CAP;
 
+    /**
+     * Packet slots held back for movement packets that left the client a moment earlier - the
+     * previous client tick's own position packet, or a trailing {@code +0.05} clear - but land in
+     * the same server tick as this burst.
+     *
+     * <p>Live logs 2026-12-19: with an add-on sending its own rotation packet every tick, 2-3
+     * extra movement packets already sat in the server tick before the burst. The sixth packet
+     * wrapped {@code q} back to 1 while {@code firstGood} was still the tick origin, so every hop
+     * above ten blocks measured from the origin blew the flat hundred and the server teleported
+     * the player back to the last accepted rung ("server corrected ... 停在第 2 段 13.0 格").
+     * Holding one slot means every hop stays inside the first five packets of any server tick even
+     * when one straggler from the neighbouring client tick shares it.</p>
+     */
+    private static final int SPILL_RESERVE = 1;
+
     /** Squared headroom kept for {@code deltaMovement} and rounding. */
-    private static final int SAFETY_MARGIN = 8;
+    private static final int SAFETY_MARGIN = 12;
 
     /**
      * Largest single hop. The server measures a hop that opens a new tick against the position the
@@ -235,7 +251,7 @@ final class FallSpoof {
      * @return the outcome; {@link SpoofResult#height()} is 0 when nothing was sent
      */
     static SpoofResult spoof(ClientPacketListener connection, LocalPlayer player, int height, int usedPackets,
-                             boolean glide) {
+                             boolean glide, @Nullable MaceKill.PendingRotation rotation) {
         // Already flying means the start command below would *stop* the glide instead of starting
         // it, and MaceKill does not get here in that state; treat it as "no budget upgrade".
         glide = glide && !player.isFallFlying();
@@ -301,7 +317,8 @@ final class FallSpoof {
         // wrapped q back to one: 19 squared against a budget of 100, a guaranteed rejection and a
         // real seventeen block fall. Rooms whose exit opens eighteen blocks or more need exactly
         // that fourth hop, so the escape was broken in the case it was written for.
-        int climbSlots = MAX_BURST_PACKETS - Math.max(0, usedPackets) - (escape > 0.0 ? 1 : 0);
+        int climbSlots = MAX_BURST_PACKETS - Math.max(0, usedPackets) - SPILL_RESERVE
+                - (escape > 0.0 ? 1 : 0);
         if (climbSlots < 1) {
             return skipped("本 tick 已发 " + usedPackets + " 个移动包，额度不够");
         }
@@ -346,7 +363,7 @@ final class FallSpoof {
         try {
             int sent = 0;
             for (Vec3 pos : path) {
-                connection.send(new ServerboundMovePlayerPacket.Pos(pos.x, pos.y, pos.z, false));
+                connection.send(movePacket(pos, rotation));
                 sent++;
                 if (glide && sent == 1) {
                     // The hop above is the one thing standing between the glide and the server:
@@ -376,6 +393,21 @@ final class FallSpoof {
         }
         return new SpoofResult((int) Math.floor(reached + 1.0E-6), path.size(), topQ, ladder, "",
                 escape, base);
+    }
+
+    /**
+     * One ladder packet. With a queued silent-aim rotation the packet is a {@code PosRot} so the
+     * serverside look direction changes as part of the burst itself: a separate {@code Rot} packet
+     * per swing used to cost one of the five movement slots and, worse, the next tick's refresh
+     * cost another. Without a rotation a plain {@code Pos} is sent and the server keeps the
+     * rotation it already has ({@code hasRot=false} makes it read the player's own angles).
+     */
+    private static ServerboundMovePlayerPacket movePacket(Vec3 pos, @Nullable MaceKill.PendingRotation rotation) {
+        if (rotation == null) {
+            return new ServerboundMovePlayerPacket.Pos(pos.x, pos.y, pos.z, false);
+        }
+        rotation.attached = true;
+        return new ServerboundMovePlayerPacket.PosRot(pos.x, pos.y, pos.z, rotation.yaw, rotation.pitch, false);
     }
 
     /**
@@ -460,32 +492,7 @@ final class FallSpoof {
      * @return the heights to climb through, ending at or below {@code target}
      */
     private static List<Double> climb(int budgetBase, int target, int maxSteps, double horizontal, boolean glide) {
-        List<Double> steps = new ArrayList<>();
-        double offset = horizontal * horizontal;
-        double current = 0.0;
-        while (current < target - 1.0E-6 && steps.size() < maxSteps) {
-            int index = budgetBase + steps.size() + 1;
-            int budgetQ = budgetFor(index);
-            // The first hop of the burst opens the tick at ground level, and the start command goes
-            // out behind it, so the server measures that one against the plain hundred whatever
-            // this flag says. Every hop from the second on is measured with the glide budget - also
-            // the second, which is the first packet the server sees after switching. An escape
-            // shifts the numbering by one, which is why the test is on the ladder index and not on
-            // whether the escape ran.
-            boolean flying = glide && index >= 2;
-            int perPacket = flying ? GLIDE_BUDGET_PER_PACKET : BUDGET_PER_PACKET;
-            double stepMax = flying ? GLIDE_STEP_MAX : STEP_MAX;
-            // The horizontal offset of an escape is charged to every packet of the ladder, not just
-            // the one that walked out: the server measures each position against the tick start.
-            int maxAbs = isqrt((int) (perPacket * budgetQ - SAFETY_MARGIN - offset));
-            double next = Math.min(target, Math.min(maxAbs, current + stepMax));
-            if (next <= current + 1.0E-6) {
-                break;
-            }
-            steps.add(next);
-            current = next;
-        }
-        return steps;
+        return FallMath.climb(budgetBase, target, maxSteps, horizontal, glide);
     }
 
     /** @return the command that starts a glide, and the one that ends it */
@@ -499,7 +506,7 @@ final class FallSpoof {
      *         the cap applied: past five packets it counts from one again
      */
     private static int budgetFor(int index) {
-        return index > PACKET_BUDGET_CAP ? 1 : Math.max(1, index);
+        return FallMath.budgetFor(index);
     }
 
     /**
@@ -697,13 +704,6 @@ final class FallSpoof {
     }
 
     private static int isqrt(int value) {
-        int root = (int) Math.sqrt(Math.max(0, value));
-        while (root * root > value) {
-            root--;
-        }
-        while ((root + 1) * (root + 1) <= value) {
-            root++;
-        }
-        return root;
+        return FallMath.isqrt(value);
     }
 }

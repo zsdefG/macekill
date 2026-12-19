@@ -38,7 +38,7 @@ import java.util.List;
  * a click for a different one, which would leave the client believing in a swap the server never
  * made.</p>
  */
-final class ElytraAssist {
+public final class ElytraAssist {
 
     private static final ElytraAssist INSTANCE = new ElytraAssist();
 
@@ -63,20 +63,40 @@ final class ElytraAssist {
 
     private final List<Move> moves = new ArrayList<>();
 
+    /** What the chest slot held before {@link #wear} started its swap, to verify the restore. */
+    private ItemStack originalChest = ItemStack.EMPTY;
+
+    /** Avoids logging the same "restore did not take yet" warning every tick. */
+    private boolean restoreWarned;
+
+    /**
+     * Lease until which a multi-tick consumer keeps the elytra on; 0 when none is held.
+     *
+     * <p>MaceKill's per-tick safety net ({@code onClientTick}) calls {@link #restoreIfIdle} and
+     * must not strip an elytra a charge is riding: both sides share this one instance, and the
+     * unconditional restore put the chestplate back on the tick after the charge wore the elytra.
+     * The server then ran {@code LivingEntity#updateFallFlying}, saw no elytra and dropped the
+     * glide on its next tick - the climb lost its 300 budget for the 100 one and was teleported
+     * back to the last accepted rung on the first merged tick (live 2026-12-19: d=+132/+84,
+     * integer multiples of the 12 block step), and 80 floating ticks later the server kicked with
+     * {@code multiplayer.disconnect.flying}.</p>
+     */
+    private long heldUntilNanos;
+
     private ElytraAssist() {
     }
 
-    static ElytraAssist get() {
+    public static ElytraAssist get() {
         return INSTANCE;
     }
 
     /** @return whether a click sequence is still waiting to be undone */
-    boolean isPending() {
+    public boolean isPending() {
         return !moves.isEmpty();
     }
 
     /** @return whether the chest slot already holds an elytra that can actually fly */
-    boolean chestHasElytra(LocalPlayer player) {
+    public boolean chestHasElytra(LocalPlayer player) {
         ItemStack chest = player.getItemBySlot(EquipmentSlot.CHEST);
         // A nearly broken elytra cannot fly, and tryToStartFallFlying() checks exactly this:
         // getDamageValue() < getMaxDamage() - 1.
@@ -90,7 +110,7 @@ final class ElytraAssist {
      *         swapped one in and when the player was already wearing one, in which case nothing is
      *         recorded and {@link #restore} has nothing to do
      */
-    String wear(LocalPlayer player, Minecraft minecraft) {
+    public String wear(LocalPlayer player, Minecraft minecraft) {
         if (chestHasElytra(player)) {
             return null;
         }
@@ -112,6 +132,9 @@ final class ElytraAssist {
         if (source < 0) {
             return "背包(0-35)与副手都没有可用鞘翅";
         }
+        // Snapshot the chest contents before the first click: restore() compares against it to
+        // prove the chest slot really came back instead of assuming the replayed clicks worked.
+        originalChest = player.getItemBySlot(EquipmentSlot.CHEST).copy();
 
         // Hotbar index i sits at menu slot 36 + i, main inventory index i at menu slot i (the menu
         // numbers those slots by container index), the offhand at 45.
@@ -139,25 +162,80 @@ final class ElytraAssist {
         return null;
     }
 
+    /** Extends the hold lease for {@code millis}; refreshed every tick while a charge glides. */
+    public void holdFor(long millis) {
+        heldUntilNanos = System.nanoTime() + millis * 1_000_000L;
+    }
+
+    /** Drops the hold lease; the next restore (or safety-net pass) is free to run. */
+    public void releaseHold() {
+        heldUntilNanos = 0L;
+    }
+
+    /** True while a consumer owns the worn elytra and the per-tick safety net must leave it. */
+    private boolean holdActive() {
+        return heldUntilNanos != 0L && System.nanoTime() < heldUntilNanos;
+    }
+
+    /**
+     * Safety-net restore for {@code MaceKill#onClientTick}: a no-op while a lease is held, so a
+     * charge that wears the elytra across ticks keeps its glide. Everything else (afterAttack,
+     * early exits, {@code reset}) uses {@link #restore}, which never respects the lease.
+     */
+    public void restoreIfIdle(LocalPlayer player, Minecraft minecraft) {
+        if (holdActive()) {
+            return;
+        }
+        restore(player, minecraft);
+    }
+
     /**
      * Replays the recorded clicks in reverse. Safe to call when nothing is pending, and safe to call
      * every tick: a restore that cannot run yet (another screen is open) is simply retried later.
      */
-    void restore(LocalPlayer player, Minecraft minecraft) {
+    public void restore(LocalPlayer player, Minecraft minecraft) {
+        heldUntilNanos = 0L;
         if (moves.isEmpty()) {
             return;
         }
 
         MultiPlayerGameMode gameMode = minecraft.gameMode;
         if (gameMode == null || player.containerMenu != player.inventoryMenu) {
+            // Another screen is open: keep every recorded click so the per-tick safety net can
+            // retry once the inventory is reachable again.
             return;
         }
 
-        for (int i = moves.size() - 1; i >= 0; i--) {
-            Move move = moves.get(i);
-            gameMode.handleInventoryMouseClick(0, move.slot(), move.button(), ClickType.SWAP, player);
+        while (!moves.isEmpty()) {
+            Move move = moves.get(moves.size() - 1);
+            try {
+                gameMode.handleInventoryMouseClick(0, move.slot(), move.button(), ClickType.SWAP,
+                        player);
+            } catch (RuntimeException exception) {
+                warnRestoreFailed("click failed: " + exception);
+                return;
+            }
+            if (move.slot() == MENU_CHEST
+                    && !ItemStack.matches(player.getItemBySlot(EquipmentSlot.CHEST), originalChest)) {
+                // The click ran but the chest slot is not back to its pre-wear stack. Do not drop
+                // the undo record: keep this move at the head of the list so the next restore pass
+                // retries it instead of forgetting how to put the chestplate back.
+                warnRestoreFailed("chest slot is still "
+                        + player.getItemBySlot(EquipmentSlot.CHEST).getItem()
+                        + " instead of " + originalChest.getItem());
+                return;
+            }
+            moves.remove(moves.size() - 1);
         }
-        moves.clear();
+        originalChest = ItemStack.EMPTY;
+        restoreWarned = false;
+    }
+
+    private void warnRestoreFailed(String detail) {
+        if (!restoreWarned) {
+            restoreWarned = true;
+            System.err.println("[MaceKill] elytra restore incomplete, keeping it pending: " + detail);
+        }
     }
 
     /**

@@ -9,7 +9,6 @@ import net.fabricmc.loader.api.FabricLoader;
 
 import java.io.IOException;
 import java.io.Reader;
-import java.io.Writer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -51,6 +50,44 @@ final class NightXRegistry {
     synchronized void registerTab(NightXTab tab) {
         tabs.removeIf(existing -> existing.id().equals(tab.id()));
         tabs.add(tab);
+        // The host loads on initialisation, but an add-on may register its tab afterwards (mod
+        // init order is not guaranteed). Apply whatever the store already holds for this tab so a
+        // late-registered add-on still starts with its saved values instead of defaults.
+        loadTab(tab);
+    }
+
+    private void loadTab(NightXTab tab) {
+        Path path = settingsPath();
+        if (!Files.exists(path)) {
+            return;
+        }
+        try (Reader reader = Files.newBufferedReader(path, StandardCharsets.UTF_8)) {
+            JsonElement parsed = JsonParser.parseReader(reader);
+            if (!parsed.isJsonObject()) {
+                return;
+            }
+            applyTab(parsed.getAsJsonObject().get(tab.id()), tab);
+        } catch (Exception exception) {
+            System.err.println("[NightX] failed to read settings for tab " + tab.id() + ": " + exception);
+        }
+    }
+
+    private static void applyTab(JsonElement tabJson, NightXTab tab) {
+        if (tabJson == null || !tabJson.isJsonObject()) {
+            return;
+        }
+        for (SettingGroup group : tab.groups()) {
+            JsonElement groupJson = tabJson.getAsJsonObject().get(group.id());
+            if (groupJson == null || !groupJson.isJsonObject()) {
+                continue;
+            }
+            for (Setting<?> setting : group.settings()) {
+                JsonElement value = groupJson.getAsJsonObject().get(setting.id());
+                if (value != null) {
+                    setting.fromJson(value);
+                }
+            }
+        }
     }
 
     synchronized List<NightXTab> tabs() {
@@ -76,12 +113,9 @@ final class NightXRegistry {
             root.add(tab.id(), tabJson);
         }
 
-        Path path = settingsPath();
         try {
-            Files.createDirectories(path.getParent());
-            try (Writer writer = Files.newBufferedWriter(path, StandardCharsets.UTF_8)) {
-                GSON.toJson(root, writer);
-            }
+            // Atomic replace: a crash mid-write must not truncate the only copy of every setting.
+            ConfigIo.writeString(settingsPath(), GSON.toJson(root));
         } catch (IOException exception) {
             System.err.println("[NightX] failed to write settings: " + exception);
         }
@@ -100,22 +134,7 @@ final class NightXRegistry {
             }
             JsonObject root = parsed.getAsJsonObject();
             for (NightXTab tab : tabs) {
-                JsonElement tabJson = root.get(tab.id());
-                if (tabJson == null || !tabJson.isJsonObject()) {
-                    continue;
-                }
-                for (SettingGroup group : tab.groups()) {
-                    JsonElement groupJson = tabJson.getAsJsonObject().get(group.id());
-                    if (groupJson == null || !groupJson.isJsonObject()) {
-                        continue;
-                    }
-                    for (Setting<?> setting : group.settings()) {
-                        JsonElement value = groupJson.getAsJsonObject().get(setting.id());
-                        if (value != null) {
-                            setting.fromJson(value);
-                        }
-                    }
-                }
+                applyTab(root.get(tab.id()), tab);
             }
         } catch (Exception exception) {
             System.err.println("[NightX] failed to read settings, keeping current values: " + exception);

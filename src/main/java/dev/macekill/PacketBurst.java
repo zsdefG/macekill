@@ -10,14 +10,15 @@ package dev.macekill;
  * of one, and the server answers with a teleport. One flush at the end of the burst collapses the
  * writes into a single segment, which shrinks that window to the time of a single read.</p>
  *
- * <p>Only the render thread ever sends, but the flag is read from the connection mixin on the same
- * call path, so the thread is checked instead of a plain boolean: a packet written from another
- * thread while a burst is in progress must still be flushed on its own.</p>
+ * <p>The burst state is per thread ({@link ThreadLocal} depth), not one global owner field: the
+ * spoof is written from the client thread, and a packet written concurrently from another thread
+ * must neither see this thread's hold-back nor clear it. Nested bursts on the same thread are
+ * counted so an inner {@link #end()} cannot release the outer burst's flush hold.</p>
  */
 public final class PacketBurst {
 
-    /** Thread currently allowed to hold back the channel flush, see {@link #begin()}. */
-    private static volatile Thread owner;
+    /** Nesting depth of the burst on the calling thread; 0 outside a burst. */
+    private static final ThreadLocal<Integer> DEPTH = ThreadLocal.withInitial(() -> 0);
 
     private PacketBurst() {
     }
@@ -29,20 +30,23 @@ public final class PacketBurst {
      *         {@link #end()} and the flush
      */
     public static boolean begin() {
-        if (owner == Thread.currentThread()) {
-            return false;
-        }
-        owner = Thread.currentThread();
-        return true;
+        int depth = DEPTH.get();
+        DEPTH.set(depth + 1);
+        return depth == 0;
     }
 
-    /** Ends the burst; the owner flushes the connection afterwards. */
+    /** Ends one nesting level of the burst; the owner flushes the connection afterwards. */
     public static void end() {
-        owner = null;
+        int depth = DEPTH.get();
+        if (depth <= 1) {
+            DEPTH.remove();
+        } else {
+            DEPTH.set(depth - 1);
+        }
     }
 
     /** @return whether the calling thread is in the middle of a burst */
     public static boolean isActive() {
-        return owner == Thread.currentThread();
+        return DEPTH.get() > 0;
     }
 }

@@ -50,6 +50,8 @@ public final class MaceKillCommand {
 
     private static final SuggestionProvider<FabricClientCommandSource> KEY_NAME_SUGGESTIONS =
             MaceKillCommand::suggestKeyNames;
+    private static final SuggestionProvider<FabricClientCommandSource> CONFIG_FILE_SUGGESTIONS =
+            MaceKillCommand::suggestConfigFiles;
 
     private MaceKillCommand() {
     }
@@ -105,7 +107,21 @@ public final class MaceKillCommand {
                 .then(ClientCommandManager.literal("elytra")
                         .executes(context -> toggleElytra(context.getSource())))
                 .then(ClientCommandManager.literal("addons")
-                        .executes(context -> listAddons(context.getSource())));
+                        .executes(context -> listAddons(context.getSource())))
+                .then(ClientCommandManager.literal("config")
+                        .executes(context -> configUsage(context.getSource()))
+                        .then(ClientCommandManager.literal("list")
+                                .executes(context -> configList(context.getSource())))
+                        .then(ClientCommandManager.literal("save")
+                                .then(ClientCommandManager.argument("name", StringArgumentType.greedyString())
+                                        .suggests(CONFIG_FILE_SUGGESTIONS)
+                                        .executes(context -> configSave(context.getSource(),
+                                                StringArgumentType.getString(context, "name")))))
+                        .then(ClientCommandManager.literal("load")
+                                .then(ClientCommandManager.argument("name", StringArgumentType.greedyString())
+                                        .suggests(CONFIG_FILE_SUGGESTIONS)
+                                        .executes(context -> configLoad(context.getSource(),
+                                                StringArgumentType.getString(context, "name"))))));
     }
 
     /**
@@ -336,8 +352,60 @@ public final class MaceKillCommand {
                 ChatFormatting.GOLD);
         chat(source, "用法：/macekill open | close | speed <" + MaceKill.MIN_FALL_HEIGHT
                 + "-" + MaceKill.MAX_FALL_HEIGHT
-                + "> | key [按键名] | debug | crit | offhand | shield | charge | elytra",
+                + "> | key [按键名] | debug | crit | offhand | shield | charge | elytra | addons"
+                + " | config save|load <文件名>",
                 ChatFormatting.GRAY);
+    }
+
+    private static int configUsage(FabricClientCommandSource source) {
+        chat(source, "用法：/macekill config save <文件名> | load <文件名> | list"
+                + "（文件位于 config/" + dev.macekill.api.ConfigManager.FOLDER_NAME
+                + "，只保存/加载 MaceKill 模块；load 前自动备份当前设置）", ChatFormatting.GRAY);
+        return 1;
+    }
+
+    private static int configList(FabricClientCommandSource source) {
+        java.util.List<dev.macekill.api.ConfigEngine.ConfigFileInfo> files = MaceApi.configFiles();
+        if (files.isEmpty()) {
+            chat(source, "还没有配置文件（config/" + dev.macekill.api.ConfigManager.FOLDER_NAME + "）", ChatFormatting.GRAY);
+            return 1;
+        }
+        chat(source, "Mace_config 配置文件（" + files.size() + " 个）：", ChatFormatting.GOLD);
+        for (dev.macekill.api.ConfigEngine.ConfigFileInfo info : files) {
+            chat(source, " - " + info.fileName() + " [" + info.kindLabel() + "] " + info.summary(), ChatFormatting.GRAY);
+        }
+        return 1;
+    }
+
+    private static CompletableFuture<Suggestions> suggestConfigFiles(
+            CommandContext<FabricClientCommandSource> context, SuggestionsBuilder builder) {
+        String remaining = builder.getRemaining().toLowerCase(Locale.ROOT);
+        for (dev.macekill.api.ConfigEngine.ConfigFileInfo info : MaceApi.configFiles()) {
+            if (info.fileName().toLowerCase(Locale.ROOT).startsWith(remaining)) {
+                builder.suggest(info.fileName());
+            }
+        }
+        return builder.buildFuture();
+    }
+
+    private static int configSave(FabricClientCommandSource source, String rawName) {
+        try {
+            chat(source, MaceApi.saveModuleConfig(MaceKillConfigModule.MODULE_ID, rawName), ChatFormatting.GREEN);
+            return 1;
+        } catch (RuntimeException exception) {
+            chat(source, "保存失败：" + exception.getMessage(), ChatFormatting.RED);
+            return 0;
+        }
+    }
+
+    private static int configLoad(FabricClientCommandSource source, String rawName) {
+        try {
+            chat(source, MaceApi.loadModuleConfig(MaceKillConfigModule.MODULE_ID, rawName), ChatFormatting.GREEN);
+            return 1;
+        } catch (RuntimeException exception) {
+            chat(source, "加载失败：" + exception.getMessage(), ChatFormatting.RED);
+            return 0;
+        }
     }
 
     private static void chat(FabricClientCommandSource source, String message, ChatFormatting color) {

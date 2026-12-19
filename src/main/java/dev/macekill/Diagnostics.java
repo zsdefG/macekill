@@ -80,6 +80,11 @@ public final class Diagnostics {
         return debug;
     }
 
+    /** Most recent reason a spoof was skipped or an attack refused; empty while all is well. */
+    public String lastSkipReason() {
+        return lastSkipReason;
+    }
+
     public void setDebug(boolean debug) {
         this.debug = debug;
     }

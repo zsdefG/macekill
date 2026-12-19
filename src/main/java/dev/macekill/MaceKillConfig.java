@@ -7,7 +7,6 @@ import net.fabricmc.loader.api.FabricLoader;
 
 import java.io.IOException;
 import java.io.Reader;
-import java.io.Writer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -62,10 +61,8 @@ public final class MaceKillConfig {
         data.toggleKey = module.keybind().get().getName();
 
         try {
-            Files.createDirectories(PATH.getParent());
-            try (Writer writer = Files.newBufferedWriter(PATH, StandardCharsets.UTF_8)) {
-                GSON.toJson(data, writer);
-            }
+            // Atomic replace so a crash mid-write cannot leave a truncated config behind.
+            dev.macekill.api.ConfigIo.writeString(PATH, GSON.toJson(data));
         } catch (IOException exception) {
             System.err.println("[MaceKill] failed to write config: " + exception);
         }

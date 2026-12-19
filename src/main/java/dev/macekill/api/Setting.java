@@ -41,6 +41,8 @@ public abstract class Setting<T> {
     private final Kind kind;
     private final Supplier<T> getter;
     private final Consumer<T> setter;
+    private String description = "";
+    private T initialValue;
 
     protected Setting(String id, String label, Kind kind, Supplier<T> getter, Consumer<T> setter) {
         this.id = id;
@@ -48,7 +50,37 @@ public abstract class Setting<T> {
         this.kind = kind;
         this.getter = getter;
         this.setter = setter;
+        // Captured while the owning settings object still holds its field initialisers, i.e. the
+        // shipped default; NightX loadAll() runs afterwards. Host rows whose module fields were
+        // already filled from the legacy file override this with defaultOf(...).
+        this.initialValue = getter.get();
     }
+
+    /** Optional one-line explanation shown while the row is hovered. */
+    public final Setting<T> description(String text) {
+        this.description = text == null ? "" : text;
+        return this;
+    }
+
+    public final String description() {
+        return description;
+    }
+
+    /** Overrides the value {@link #reset()} restores; used where load order hides the default. */
+    public final Setting<T> defaultOf(T value) {
+        this.initialValue = value;
+        return this;
+    }
+
+    /** Restores the default this row was created with (or given via {@link #defaultOf}). */
+    public void reset() {
+        if (kind != Kind.ACTION) {
+            set(initialValue);
+        }
+    }
+
+    /** Applies a preset value written as text; {@code false} when the text is not valid here. */
+    public abstract boolean applyText(String raw);
 
     /** Stable machine name, unique inside its group. Used as the JSON key. */
     public final String id() {
@@ -173,6 +205,11 @@ public abstract class Setting<T> {
         @Override
         public void fromJson(JsonElement json) {
         }
+
+        @Override
+        public boolean applyText(String raw) {
+            return false;
+        }
     }
 
     /** On/off switch. */
@@ -202,6 +239,20 @@ public abstract class Setting<T> {
             if (json != null && json.isJsonPrimitive() && json.getAsJsonPrimitive().isBoolean()) {
                 set(json.getAsBoolean());
             }
+        }
+
+        @Override
+        public boolean applyText(String raw) {
+            String text = raw == null ? "" : raw.trim().toLowerCase(Locale.ROOT);
+            if (text.equals("true") || text.equals("1") || text.equals("on") || text.equals("开")) {
+                set(true);
+                return true;
+            }
+            if (text.equals("false") || text.equals("0") || text.equals("off") || text.equals("关")) {
+                set(false);
+                return true;
+            }
+            return false;
         }
     }
 
@@ -245,11 +296,16 @@ public abstract class Setting<T> {
         /** Applies a typed value; {@code false} when the text is not a number. */
         public boolean setFromText(String text) {
             try {
-                set(Integer.parseInt(text.trim()));
+                set(Math.max(min, Math.min(max, Integer.parseInt(text.trim()))));
                 return true;
             } catch (NumberFormatException notANumber) {
                 return false;
             }
+        }
+
+        @Override
+        public boolean applyText(String raw) {
+            return setFromText(raw);
         }
 
         @Override
@@ -324,11 +380,17 @@ public abstract class Setting<T> {
         /** Applies a typed value; {@code false} when the text is not a number. */
         public boolean setFromText(String text) {
             try {
-                set(Double.parseDouble(text.trim()));
+                double parsed = Double.parseDouble(text.trim());
+                set(Math.max(min, Math.min(max, parsed)));
                 return true;
             } catch (NumberFormatException notANumber) {
                 return false;
             }
+        }
+
+        @Override
+        public boolean applyText(String raw) {
+            return setFromText(raw);
         }
 
         @Override
@@ -417,6 +479,18 @@ public abstract class Setting<T> {
                 }
             }
         }
+
+        @Override
+        public boolean applyText(String raw) {
+            String name = raw == null ? "" : raw.trim();
+            for (E candidate : values) {
+                if (candidate.name().equalsIgnoreCase(name)) {
+                    set(candidate);
+                    return true;
+                }
+            }
+            return false;
+        }
     }
 
     /** Packed ARGB colour; clicking cycles the NightX palette (no per-channel editing yet). */
@@ -480,6 +554,20 @@ public abstract class Setting<T> {
                 // keep the current colour
             }
         }
+
+        @Override
+        public boolean applyText(String raw) {
+            String text = raw == null ? "" : raw.trim();
+            if (text.startsWith("#")) {
+                text = text.substring(1);
+            }
+            try {
+                set(0xFF000000 | Integer.parseInt(text, 16));
+                return true;
+            } catch (NumberFormatException ignored) {
+                return false;
+            }
+        }
     }
 
     /** Keyboard/mouse binding; the NightX screen captures the next press while this row is armed. */
@@ -523,6 +611,20 @@ public abstract class Setting<T> {
                 set(InputConstants.getKey(name));
             } catch (RuntimeException ignored) {
                 // unknown key name: leave the binding alone
+            }
+        }
+
+        @Override
+        public boolean applyText(String raw) {
+            String name = raw == null ? "" : raw.trim();
+            if (name.isEmpty()) {
+                return false;
+            }
+            try {
+                set(InputConstants.getKey(name));
+                return true;
+            } catch (RuntimeException ignored) {
+                return false;
             }
         }
     }

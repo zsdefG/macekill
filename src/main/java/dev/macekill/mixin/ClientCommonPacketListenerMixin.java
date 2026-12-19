@@ -66,11 +66,11 @@ public abstract class ClientCommonPacketListenerMixin {
             // never sees a half-charged hit at all.
             if (MaceKill.get().suppressUnchargedAttack()) {
                 ci.cancel();
-                // The spoof for this swing already went out from onAttack(), but the attack packet
-                // never reaches the server, so the RETURN hook below never runs. Without clearing it
-                // here the fake fall distance stays on the server's copy and the next real landing
-                // charges it as fall damage - the ~17 block self-hit seen in live logs.
-                MaceKill.get().afterAttack();
+                // The gate runs before onAttackPacket() for this same packet, so there is normally
+                // no spoof to unwind. onAttackPacketCancelled() only cleans up when a spoof really
+                // is pending - calling afterAttack() unconditionally here rolled back transaction
+                // state (slot/sprint/hand/elytra lease) that could belong to another attack.
+                MaceKill.get().onAttackPacketCancelled();
                 return;
             }
             MaceKill.get().onAttackPacket(entityId(interact));

@@ -13,7 +13,12 @@ repositories {
     mavenCentral()
 }
 
+configurations {
+    selftestGson
+}
+
 dependencies {
+    selftestGson "com.google.code.gson:gson:2.10.1"
     minecraft "com.mojang:minecraft:${project.minecraft_version}"
     mappings loom.officialMojangMappings()
     modImplementation "net.fabricmc:fabric-loader:${project.loader_version}"
@@ -36,4 +41,24 @@ java {
     sourceCompatibility = JavaVersion.VERSION_21
     targetCompatibility = JavaVersion.VERSION_21
     withSourcesJar()
+}
+
+// Plain-JVM self test for the pure budget arithmetic (no Minecraft classes, no JUnit needed).
+sourceSets {
+    selftest {
+        java.srcDir 'src/selftest/java'
+        // ConfigEngine is pure JVM (directory + ConfigModule + Gson): it must not drag in the
+        // full Fabric runtime classpath (dev-launch-injector etc. are not cached offline), so the
+        // self test only adds its own Gson dependency alongside the compiled main classes.
+        compileClasspath = sourceSets.main.output + configurations.selftestGson
+        runtimeClasspath = sourceSets.main.output + configurations.selftestGson
+    }
+}
+
+tasks.register('selfTest', JavaExec) {
+    group = 'verification'
+    description = 'Runs the pure-JVM budget arithmetic and config engine self tests'
+    dependsOn tasks.named('selftestClasses')
+    classpath = sourceSets.selftest.output + sourceSets.main.output + configurations.selftestGson
+    mainClass = 'dev.macekill.SelfTest'
 }

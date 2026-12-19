@@ -1,24 +1,31 @@
 package dev.macekill.api;
 
-import net.minecraft.ChatFormatting;
 import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.network.chat.Component;
 import org.lwjgl.glfw.GLFW;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * The shared NightX screen: a TAB-style layout in the spirit of the NightX client.
  *
  * <p>Geometry, in GUI-scaled pixels (all values are multiplied by {@link NightXTheme#uiScale()}):
- * a centred 420x236 panel with a 14 px outer margin, a 108 px tab column and a list area filling
+ * a centred 520x300 panel with a 14 px outer margin, a 120 px tab column and a list area filling
  * the rest. The header band is 22 px tall, every setting row is 18 px, group headers are 20 px, and
  * each row is separated by a 1 px translucent line. Rows are clipped to the list area with a
  * scissor, so a long list scrolls under the panel edge instead of drawing over the tabs.</p>
+ *
+ * <p>Footer controls (2026-12): a search box filters rows by label, id and description; clicking a
+ * group header collapses or expands it; "重置本页" restores the current tab's defaults; and one
+ * button per {@link NightXPresets.Preset} applies that preset to every tab. Hovering any row shows
+ * its {@link Setting#description()} in a small tooltip.</p>
  *
  * <p>Columns are aligned: the label starts at listX + 12, the value right-aligns to listRight - 12,
  * and the key/colour swatch sits immediately left of the value text. Navigation: mouse wheel or
@@ -36,6 +43,7 @@ public final class NightXScreen extends Screen {
     private static final int ROW_HEIGHT = 18;
     private static final int GROUP_HEIGHT = 20;
     private static final int PADDING = 12;
+    private static final int FOOTER_HEIGHT = 18;
 
     private static final int COLOR_DIM = 0xC0101216;
     private static final int COLOR_PANEL = 0xF01A1D25;
@@ -61,6 +69,29 @@ public final class NightXScreen extends Screen {
     private Setting<?> editing;
 
     private String editBuffer = "";
+
+    /** Row label/description search text; empty shows everything. */
+    private String search = "";
+    private boolean searchFocused;
+
+    /** Group ids collapsed in the current tab. */
+    private final Set<String> collapsed = new HashSet<>();
+
+    /** Setting row under the pointer last frame, for the description tooltip. */
+    private Setting<?> hoveredSetting;
+
+    /** Footer hit rectangles, rebuilt every render. */
+    private int searchX0;
+    private int searchX1;
+    private int footerY0;
+    private int footerY1;
+    private final List<FooterButton> footerButtons = new ArrayList<>();
+
+    private record FooterButton(int x0, int x1, String action, String label) {
+        boolean hit(double x, double y, int y0, int y1) {
+            return x >= x0 && x < x1 && y >= y0 && y < y1;
+        }
+    }
 
     /** Smoothed 0..1 bar positions, animated towards the real value like Meteor's sliders. */
     private final Map<Setting<?>, Float> barAnim = new IdentityHashMap<>();
@@ -109,7 +140,7 @@ public final class NightXScreen extends Screen {
         listX = tabsLeft ? panelX + tabWidth : panelX;
         listWidth = panelWidth - tabWidth;
         listTop = panelY + (int) (HEADER_HEIGHT * scale);
-        listBottom = panelY + panelHeight - 4;
+        listBottom = panelY + panelHeight - (int) (FOOTER_HEIGHT * scale);
     }
 
     // ---------------------------------------------------------------- layout of rows
@@ -121,15 +152,48 @@ public final class NightXScreen extends Screen {
         return tabs.get(activeTab).groups();
     }
 
+    private boolean matchesSearch(Setting<?> setting) {
+        if (search.isEmpty()) {
+            return true;
+        }
+        String query = search.toLowerCase(Locale.ROOT);
+        return setting.label().toLowerCase(Locale.ROOT).contains(query)
+                || setting.id().toLowerCase(Locale.ROOT).contains(query)
+                || setting.description().toLowerCase(Locale.ROOT).contains(query);
+    }
+
+    private boolean groupCollapsed(SettingGroup group) {
+        // Searching temporarily expands collapsed groups so matches cannot hide behind a header.
+        return search.isEmpty() && collapsed.contains(group.id());
+    }
+
+    private List<Setting<?>> visibleSettings(SettingGroup group) {
+        List<Setting<?>> visible = new ArrayList<>();
+        if (groupCollapsed(group)) {
+            return visible;
+        }
+        for (Setting<?> setting : group.settings()) {
+            if (matchesSearch(setting)) {
+                visible.add(setting);
+            }
+        }
+        return visible;
+    }
+
     private void buildRows() {
         rows.clear();
+        double scale = NightXTheme.uiScale();
         int y = listTop - (int) scroll;
         for (SettingGroup group : groups()) {
+            List<Setting<?>> visible = visibleSettings(group);
+            if (!search.isEmpty() && visible.isEmpty()) {
+                continue;
+            }
             rows.add(new Row(y, group, null));
-            y += (int) (GROUP_HEIGHT * NightXTheme.uiScale());
-            for (Setting<?> setting : group.settings()) {
+            y += (int) (GROUP_HEIGHT * scale);
+            for (Setting<?> setting : visible) {
                 rows.add(new Row(y, group, setting));
-                y += (int) (ROW_HEIGHT * NightXTheme.uiScale());
+                y += (int) (ROW_HEIGHT * scale);
             }
         }
     }
@@ -137,7 +201,7 @@ public final class NightXScreen extends Screen {
     private List<Setting<?>> flatSettings() {
         List<Setting<?>> flat = new ArrayList<>();
         for (SettingGroup group : groups()) {
-            flat.addAll(group.settings());
+            flat.addAll(visibleSettings(group));
         }
         return flat;
     }
@@ -146,7 +210,11 @@ public final class NightXScreen extends Screen {
         int total = 0;
         double scale = NightXTheme.uiScale();
         for (SettingGroup group : groups()) {
-            total += (int) (GROUP_HEIGHT * scale) + group.settings().size() * (int) (ROW_HEIGHT * scale);
+            int count = visibleSettings(group).size();
+            if (!search.isEmpty() && count == 0) {
+                continue;
+            }
+            total += (int) (GROUP_HEIGHT * scale) + count * (int) (ROW_HEIGHT * scale);
         }
         return total;
     }
@@ -173,13 +241,69 @@ public final class NightXScreen extends Screen {
         graphics.drawString(font, hint, panelX + panelWidth - PADDING - font.width(hint), panelY + 7, COLOR_MUTED, false);
 
         renderTabs(graphics, mouseX, mouseY);
-        renderList(graphics);
+        renderList(graphics, mouseX, mouseY);
+        renderFooter(graphics, mouseX, mouseY);
+        renderTooltip(graphics, mouseX, mouseY);
+    }
 
-        int footerY = panelY + panelHeight - 14;
-        String help = capturing == null
-                ? "拖拽/点击数值条 · Enter 输入 · 滚轮/↑↓ 滚动 · 按键行按任意键改绑"
-                : "按下要绑定的键…（Esc 取消）";
-        graphics.drawString(font, help, listX + PADDING, footerY, COLOR_MUTED, false);
+    private void renderFooter(GuiGraphics graphics, int mouseX, int mouseY) {
+        footerY0 = listBottom + 1;
+        footerY1 = panelY + panelHeight;
+        int baseline = footerY0 + 4;
+
+        // Search box on the left.
+        String searchText = search.isEmpty()
+                ? (searchFocused ? "输入关键词…" : "搜索设置…")
+                : (search + (searchFocused ? "_" : ""));
+        int searchWidth = Math.min((int) (listWidth * 0.34), 132);
+        searchX0 = listX + PADDING;
+        searchX1 = Math.min(listX + listWidth - PADDING, searchX0 + searchWidth);
+        graphics.fill(searchX0 - 3, footerY0, searchX1 + 3, footerY1 - 1, COLOR_ROW);
+        if (searchFocused) {
+            graphics.fill(searchX0 - 3, footerY0, searchX1 + 3, footerY0 + 1, NightXTheme.accent());
+        }
+        graphics.drawString(font, searchText, searchX0, baseline,
+                search.isEmpty() && !searchFocused ? COLOR_MUTED : COLOR_TEXT, false);
+
+        // Buttons on the right: 重置本页 then one per preset.
+        footerButtons.clear();
+        List<String> labels = new ArrayList<>();
+        List<String> actions = new ArrayList<>();
+        labels.add("重置本页");
+        actions.add("reset");
+        for (NightXPresets.Preset preset : MaceApi.presets()) {
+            labels.add(preset.label());
+            actions.add("preset:" + preset.id());
+        }
+        int totalWidth = 0;
+        int[] widths = new int[labels.size()];
+        for (int i = 0; i < labels.size(); i++) {
+            widths[i] = font.width(labels.get(i)) + 10;
+            totalWidth += widths[i] + 6;
+        }
+        int x = listX + listWidth - PADDING - (totalWidth - 6);
+        for (int i = 0; i < labels.size(); i++) {
+            int x1 = x + widths[i];
+            boolean hovered = mouseX >= x && mouseX < x1 && mouseY >= footerY0 && mouseY < footerY1 - 1;
+            graphics.fill(x, footerY0, x1, footerY1 - 1, hovered ? NightXTheme.accent() : COLOR_ROW_ALT);
+            graphics.drawString(font, labels.get(i), x + 5, baseline, hovered ? 0xFF101218 : COLOR_TEXT, false);
+            footerButtons.add(new FooterButton(x, x1, actions.get(i), labels.get(i)));
+            x = x1 + 6;
+        }
+    }
+
+    private void renderTooltip(GuiGraphics graphics, int mouseX, int mouseY) {
+        if (capturing != null || hoveredSetting == null || hoveredSetting.description().isEmpty()) {
+            return;
+        }
+        String text = hoveredSetting.description();
+        int textWidth = font.width(text);
+        int x = Math.min(width - textWidth - 10, mouseX + 8);
+        int y = Math.min(height - 14, mouseY + 12);
+        x = Math.max(2, x);
+        graphics.fill(x - 4, y - 3, x + textWidth + 4, y + 10, 0xF0101216);
+        graphics.fill(x - 4, y - 3, x + textWidth + 4, y - 2, NightXTheme.accent());
+        graphics.drawString(font, text, x, y, COLOR_TEXT, false);
     }
 
     private void renderTabs(GuiGraphics graphics, int mouseX, int mouseY) {
@@ -202,33 +326,45 @@ public final class NightXScreen extends Screen {
         }
     }
 
-    private void renderList(GuiGraphics graphics) {
+    private void renderList(GuiGraphics graphics, int mouseX, int mouseY) {
         buildRows();
+        double scale = NightXTheme.uiScale();
+        hoveredSetting = null;
         graphics.enableScissor(listX, listTop, listX + listWidth, listBottom);
         int index = 0;
+        boolean pointerInList = mouseX >= listX && mouseX < listX + listWidth
+                && mouseY >= listTop && mouseY < listBottom;
         for (Row row : rows) {
-            if (row.top() + (int) (ROW_HEIGHT * NightXTheme.uiScale()) < listTop) {
-                index++;
+            int rowHeight = (int) ((row.setting() == null ? GROUP_HEIGHT : ROW_HEIGHT) * scale);
+            if (row.top() + rowHeight < listTop) {
+                if (row.setting() != null) {
+                    index++;
+                }
                 continue;
             }
             if (row.top() > listBottom) {
                 break;
             }
             if (row.setting() == null) {
+                boolean isCollapsed = groupCollapsed(row.group());
                 graphics.fill(listX, row.top() + 6, listX + listWidth - PADDING, row.top() + 7, NightXTheme.accent());
-                graphics.drawString(font, row.group().title(), listX + PADDING, row.top() + 10, NightXTheme.accent(), false);
+                String marker = isCollapsed ? "▸ " : "▾ ";
+                graphics.drawString(font, marker + row.group().title(), listX + PADDING, row.top() + 10,
+                        NightXTheme.accent(), false);
             } else {
                 boolean selectedRow = index == selected;
                 int background = selectedRow ? COLOR_ROW_ALT : (index % 2 == 0 ? COLOR_ROW : COLOR_PANEL);
-                graphics.fill(listX, row.top(), listX + listWidth, row.top() + (int) (ROW_HEIGHT * NightXTheme.uiScale()),
-                        background);
-                graphics.fill(listX, row.top() + (int) (ROW_HEIGHT * NightXTheme.uiScale()) - 1,
-                        listX + listWidth, row.top() + (int) (ROW_HEIGHT * NightXTheme.uiScale()), COLOR_SEPARATOR);
+                graphics.fill(listX, row.top(), listX + listWidth, row.top() + rowHeight, background);
+                graphics.fill(listX, row.top() + rowHeight - 1,
+                        listX + listWidth, row.top() + rowHeight, COLOR_SEPARATOR);
                 Setting<?> setting = row.setting();
+                if (pointerInList && mouseY >= row.top() && mouseY < row.top() + rowHeight) {
+                    hoveredSetting = setting;
+                }
                 graphics.drawString(font, setting.label(), listX + PADDING, row.top() + 5, COLOR_TEXT, false);
                 drawValue(graphics, setting, row.top());
+                index++;
             }
-            index++;
         }
         graphics.disableScissor();
         drawScrollbar(graphics);
@@ -296,28 +432,61 @@ public final class NightXScreen extends Screen {
                 activeTab = i;
                 scroll = 0;
                 selected = 0;
+                search = "";
+                searchFocused = false;
                 return true;
             }
             y += tabHeight + 2;
+        }
+
+        // Footer: search box and buttons.
+        if (mouseY >= footerY0 && mouseY < footerY1) {
+            if (mouseX >= searchX0 - 3 && mouseX <= searchX1 + 3) {
+                searchFocused = true;
+                capturing = null;
+                editing = null;
+                return true;
+            }
+            for (FooterButton footerButton : footerButtons) {
+                if (footerButton.hit(mouseX, mouseY, footerY0, footerY1)) {
+                    actOnFooterButton(footerButton.action());
+                    return true;
+                }
+            }
+            searchFocused = false;
+            return true;
         }
 
         if (mouseX < listX || mouseX >= listX + listWidth || mouseY < listTop || mouseY >= listBottom) {
             return super.mouseClicked(mouseX, mouseY, button);
         }
 
+        searchFocused = false;
         buildRows();
-        int index = 0;
+        int groupHeight = (int) (GROUP_HEIGHT * scale);
         for (Row row : rows) {
+            if (row.setting() == null) {
+                if (mouseY >= row.top() && mouseY < row.top() + groupHeight) {
+                    if (collapsed.contains(row.group().id())) {
+                        collapsed.remove(row.group().id());
+                    } else {
+                        collapsed.add(row.group().id());
+                    }
+                    selected = 0;
+                    scroll = Math.max(0, Math.min(scroll, Math.max(0, contentHeight() - (listBottom - listTop))));
+                    return true;
+                }
+                continue;
+            }
             int rowBottom = row.top() + (int) (ROW_HEIGHT * scale);
-            if (row.setting() != null && mouseY >= row.top() && mouseY < rowBottom) {
-                selected = index;
+            if (mouseY >= row.top() && mouseY < rowBottom) {
+                selected = flatSettings().indexOf(row.setting());
                 Setting<?> setting = row.setting();
                 if (setting instanceof Setting.Key keySetting) {
                     capturing = keySetting;
                     return true;
                 }
                 if (setting instanceof Setting.Int || setting instanceof Setting.Decimal) {
-                    selected = index;
                     dragging = setting;
                     applyFraction(setting, mouseX);
                     return true;
@@ -334,9 +503,22 @@ public final class NightXScreen extends Screen {
                 }
                 return true;
             }
-            index++;
         }
         return super.mouseClicked(mouseX, mouseY, button);
+    }
+
+    private void actOnFooterButton(String action) {
+        if (action.equals("reset")) {
+            for (SettingGroup group : groups()) {
+                for (Setting<?> setting : group.settings()) {
+                    setting.reset();
+                }
+            }
+            return;
+        }
+        if (action.startsWith("preset:")) {
+            MaceApi.applyPreset(action.substring("preset:".length()));
+        }
     }
 
     @Override
@@ -372,6 +554,14 @@ public final class NightXScreen extends Screen {
 
     @Override
     public boolean charTyped(char codePoint, int modifiers) {
+        if (searchFocused) {
+            if (codePoint >= 32 && codePoint != 127 && !Character.isISOControl(codePoint)
+                    && search.length() < 48) {
+                search += codePoint;
+                scroll = 0;
+            }
+            return true;
+        }
         if (editing != null) {
             if ((codePoint >= '0' && codePoint <= '9') || codePoint == '.' || codePoint == '-') {
                 if (editBuffer.length() < 12) {
@@ -385,6 +575,25 @@ public final class NightXScreen extends Screen {
 
     @Override
     public boolean keyPressed(int keyCode, int scanCode, int modifiers) {
+        if (searchFocused) {
+            switch (keyCode) {
+                case GLFW.GLFW_KEY_ESCAPE -> {
+                    search = "";
+                    searchFocused = false;
+                    scroll = 0;
+                }
+                case GLFW.GLFW_KEY_ENTER, GLFW.GLFW_KEY_KP_ENTER -> searchFocused = false;
+                case GLFW.GLFW_KEY_BACKSPACE -> {
+                    if (!search.isEmpty()) {
+                        search = search.substring(0, search.length() - 1);
+                        scroll = 0;
+                    }
+                }
+                default -> {
+                }
+            }
+            return true;
+        }
         if (capturing != null) {
             if (keyCode == GLFW.GLFW_KEY_ESCAPE) {
                 capturing = null;
@@ -455,20 +664,6 @@ public final class NightXScreen extends Screen {
         }
     }
 
-    private static String typedCharacter(int keyCode) {
-        if (keyCode >= GLFW.GLFW_KEY_0 && keyCode <= GLFW.GLFW_KEY_9) {
-            return String.valueOf((char) ('0' + keyCode - GLFW.GLFW_KEY_0));
-        }
-        if (keyCode >= GLFW.GLFW_KEY_KP_0 && keyCode <= GLFW.GLFW_KEY_KP_9) {
-            return String.valueOf((char) ('0' + keyCode - GLFW.GLFW_KEY_KP_0));
-        }
-        return switch (keyCode) {
-            case GLFW.GLFW_KEY_MINUS, GLFW.GLFW_KEY_KP_SUBTRACT -> "-";
-            case GLFW.GLFW_KEY_PERIOD, GLFW.GLFW_KEY_KP_DECIMAL -> ".";
-            default -> null;
-        };
-    }
-
     private static void applyText(Setting<?> setting, String text) {
         if (setting instanceof Setting.Int integer) {
             integer.setFromText(text);
@@ -481,15 +676,17 @@ public final class NightXScreen extends Screen {
         buildRows();
         int index = 0;
         for (Row row : rows) {
-            if (row.setting() != null && index == selected) {
-                if (row.top() < listTop) {
-                    scroll = Math.max(0, scroll - (listTop - row.top()) - ROW_HEIGHT);
-                } else if (row.top() + ROW_HEIGHT > listBottom) {
-                    scroll += row.top() + ROW_HEIGHT - listBottom;
+            if (row.setting() != null) {
+                if (index == selected) {
+                    if (row.top() < listTop) {
+                        scroll = Math.max(0, scroll - (listTop - row.top()) - ROW_HEIGHT);
+                    } else if (row.top() + ROW_HEIGHT > listBottom) {
+                        scroll += row.top() + ROW_HEIGHT - listBottom;
+                    }
+                    return;
                 }
-                return;
+                index++;
             }
-            index++;
         }
     }
 

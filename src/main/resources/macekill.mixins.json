@@ -8,6 +8,7 @@
     "ClientPacketListenerMixin",
     "ConnectionAccessor",
     "ConnectionMixin",
+    "LivingEntityMixin",
     "MinecraftMixin",
     "MultiPlayerGameModeMixin",
     "KeyboardHandlerMixin",
